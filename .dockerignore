@@ -1,0 +1,9 @@
+.venv
+web/node_modules
+web/dist
+.git
+.github
+.playwright-mcp
+tests
+*.db
+**/__pycache__
