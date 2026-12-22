@@ -15,7 +15,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt pytest httpx
-      - run: pytest -q tests
+      - run: python -m pytest -q tests
   web:
     runs-on: ubuntu-latest
     defaults:
