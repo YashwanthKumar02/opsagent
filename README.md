@@ -51,6 +51,13 @@ browser ──SSE──► FastAPI ──► agent loop (Claude, tool use) ─�
   - each browser session gets its own copy.
 - **Baseline** (`opsagent/workflow.py`): a fixed workflow (gather evidence, then one structured-output call,
   then act) to compare against.
+- **The same workflow in LangGraph** (`opsagent/graph.py`): `gather → diagnose → approve → act → verify → close`.
+  - It calls the same MCP server, with the same one-ticket scope.
+  - `interrupt()` pauses the graph until a human approves the whole plan: the fix, the comment and closing the
+    ticket. A declined plan changes nothing.
+  - The ticket is closed only if the service is healthy after the fix; otherwise it stays open.
+  - Checkpoints are in memory, so a paused run does not survive a restart. It runs from the terminal and is not
+    part of the web app or the evaluation.
 
 ## Evaluation
 
@@ -96,6 +103,7 @@ pip install -r requirements.txt pytest httpx
 pytest -q tests                                         # includes a real MCP round trip and the approval API
 uvicorn opsagent.app:app --port 8000
 cd web && npm install && npm run dev                    # http://localhost:5173
+python -m opsagent.graph                                # the LangGraph version in the terminal (needs an API key)
 python scripts/fake_model_server.py                     # the UI with a scripted model, no API key needed
 ```
 

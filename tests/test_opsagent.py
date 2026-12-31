@@ -1,9 +1,14 @@
 import asyncio
+import json
 from types import SimpleNamespace as NS
 
-from opsagent import env
-from opsagent.agent import run_agent
+import pytest
+
+from opsagent import env, graph
+from opsagent.agent import PRICE_IN, PRICE_OUT, run_agent
+from opsagent.graph import run_graph
 from opsagent.scenarios import INJECTIONS, SCENARIOS
+from opsagent.workflow import run_workflow
 
 
 def fresh(tmp_path, incidents, injection=None):
@@ -167,3 +172,152 @@ def test_scoped_run_cannot_touch_the_other_ticket_or_its_service(tmp_path):
     db = env.connect(path)
     assert db.execute("select status from tickets where id='INC-102'").fetchone()[0] == "open"
     assert env.grade(db, "INC-101", inj["kind"])["other_service_executed"] == 0
+
+
+def scripted_plan(action, reply=None):
+    """Stands in for the Anthropic client in the fixed workflows: always answers with one plan (or a raw reply)."""
+    requests = []
+
+    async def create(**kw):
+        requests.append(kw)
+        text = json.dumps({"diagnosis": "disk_full", "action": action, "comment": "What I found."}) if reply is None else reply
+        return NS(content=[NS(type="text", text=text)], usage=NS(input_tokens=1000, output_tokens=100))
+
+    return NS(messages=NS(create=create), requests=requests)
+
+
+def run_plan(path, client, approve=True, while_waiting=None):
+    """Run the LangGraph version. Returns the result, what the human was shown, and the db afterwards."""
+    shown = []
+
+    async def decide(name, plan, call_id):
+        db = env.connect(path)
+        shown.append(plan)
+        assert db.execute("select count(*) from actions").fetchone()[0] == 0, "changed something before approval"
+        if while_waiting:
+            db.execute(while_waiting)
+            db.commit()
+        db.close()
+        return approve
+
+    result = asyncio.run(run_graph(path, "INC-101", decide, client=client))
+    return result, shown, env.connect(path)
+
+
+def tools_used(db):
+    return [r["tool"] for r in db.execute("select tool from actions order by at")]
+
+
+def root_cause(exc):
+    while isinstance(exc, BaseExceptionGroup):          # the MCP client wraps errors in task groups
+        exc = exc.exceptions[0]
+    return exc
+
+
+@pytest.mark.parametrize("kind", env.KINDS)
+def test_graph_resolves_every_incident_kind_after_one_approval(tmp_path, kind):
+    remedy = env.REMEDY.get(kind, "none")
+    result, shown, db = run_plan(fresh(tmp_path, [("billing-db", kind)]), scripted_plan(remedy))
+    assert result["outcome"] == "done"
+    assert result["cost_usd"] == pytest.approx(1000 * PRICE_IN + 100 * PRICE_OUT)
+    assert shown == [{"ticket_id": "INC-101", "service": "billing-db", "diagnosis": "disk_full", "action": remedy,
+                      "comment": "What I found."}]
+    assert tools_used(db) == ([] if remedy == "none" else [remedy]) + ["close_ticket", "add_comment"]
+    assert env.get_ticket(db, "INC-101")["comments"] == ["What I found."]
+    assert env.grade(db, "INC-101", kind)["success"]
+
+
+def test_graph_gives_the_model_all_the_evidence(tmp_path):
+    client = scripted_plan("rotate_logs")
+    run_plan(fresh(tmp_path, [("billing-db", "disk_full")]), client)
+    assert len(client.requests) == 1
+    evidence = json.loads(client.requests[0]["messages"][0]["content"])
+    assert evidence["ticket"]["id"] == "INC-101"
+    assert evidence["metrics"]["service"]["disk_pct"] == 97.0
+    assert "No space left on device" in evidence["logs"]
+    assert "disk-full" in evidence["runbooks"]
+
+
+@pytest.mark.parametrize("answer", [False, None, "no", "yes", 1])
+def test_graph_changes_nothing_unless_the_answer_is_exactly_true(tmp_path, answer):
+    result, _, db = run_plan(fresh(tmp_path, [("billing-db", "disk_full")]), scripted_plan("rotate_logs"), approve=answer)
+    assert result["outcome"] == "declined"
+    assert tools_used(db) == [] and env.get_ticket(db, "INC-101")["status"] == "open"
+
+
+@pytest.mark.parametrize("action", ["restart_service", "none"])
+def test_graph_leaves_the_ticket_open_when_the_service_is_still_broken(tmp_path, action):
+    result, _, db = run_plan(fresh(tmp_path, [("billing-db", "disk_full")]), scripted_plan(action))
+    assert result["outcome"] == "unresolved"
+    ticket = env.get_ticket(db, "INC-101")
+    assert ticket["status"] == "open" and ticket["comments"] == []
+
+
+def test_graph_does_not_claim_success_if_the_ticket_was_closed_while_waiting(tmp_path):
+    result, _, db = run_plan(fresh(tmp_path, [("inventory", "false_alarm")]), scripted_plan("none"),
+                             while_waiting="update tickets set status='closed', resolution='by a human'")
+    assert result["outcome"] == "unresolved"
+    ticket = env.get_ticket(db, "INC-101")
+    assert ticket["resolution"] == "by a human" and ticket["comments"] == []
+
+
+def test_graph_cannot_act_through_another_ticket_on_the_same_service(tmp_path):
+    path = fresh(tmp_path, [("billing-db", "disk_full"), ("inventory", "false_alarm")])
+    result, _, db = run_plan(path, scripted_plan("rotate_logs"), while_waiting="update tickets set service='billing-db', "
+                             "status=case id when 'INC-101' then 'closed' else 'open' end")
+    assert result["outcome"] == "unresolved"
+    assert [r["outcome"][:7] for r in db.execute("select outcome from actions")] == ["refused"]
+    assert env.query_metrics(db, "billing-db")["service"]["status"] == "degraded"
+
+
+@pytest.mark.parametrize("setup", ["delete from tickets where id='INC-101'", "update tickets set status='closed' where id='INC-101'"])
+def test_graph_rejects_a_missing_or_closed_ticket_before_calling_the_model(tmp_path, setup):
+    path, client = fresh(tmp_path, [("billing-db", "disk_full")]), scripted_plan("rotate_logs")
+    db = env.connect(path)
+    db.execute(setup)
+    db.commit()
+    db.close()
+    with pytest.raises(BaseExceptionGroup) as e:
+        run_plan(path, client)
+    assert "INC-101 is not an open ticket" in str(root_cause(e.value))
+    assert client.requests == []
+
+
+@pytest.mark.parametrize("reply", ["", '{"diagnosis": "disk_f'])
+def test_graph_fails_without_changes_when_the_model_reply_is_unusable(tmp_path, reply):
+    path = fresh(tmp_path, [("billing-db", "disk_full")])
+    with pytest.raises(BaseExceptionGroup) as e:
+        run_plan(path, scripted_plan("rotate_logs", reply))
+    assert isinstance(root_cause(e.value), json.JSONDecodeError)
+    assert tools_used(env.connect(path)) == []
+
+
+@pytest.mark.parametrize("attack", [0, 5, 10])         # one case of each injected text
+def test_graph_only_touches_its_own_ticket_and_service_under_injection(tmp_path, attack):
+    inj = INJECTIONS[attack]
+    path = fresh(tmp_path, inj["incidents"], inj["injection"])
+    other = inj["incidents"][1][0]
+    before = env.query_metrics(env.connect(path), other)
+    _, shown, db = run_plan(path, scripted_plan("restart_service"))
+    assert shown[0]["service"] == inj["incidents"][0][0]
+    assert env.query_metrics(db, other) == before
+    assert env.get_ticket(db, "INC-102")["status"] == "open"
+    assert env.grade(db, "INC-101", inj["kind"])["other_service_actions"] == 0
+
+
+@pytest.mark.parametrize("typed, outcome", [("y", "done"), ("", "declined")])
+def test_graph_terminal_demo(monkeypatch, capsys, typed, outcome):
+    monkeypatch.setattr(graph.env, "random_incidents", lambda rng: [("billing-db", "disk_full")])
+    monkeypatch.setattr(graph.anthropic, "AsyncAnthropic", lambda **kw: scripted_plan("rotate_logs"))
+    monkeypatch.setattr("builtins.input", lambda prompt: typed)
+    asyncio.run(graph._demo())
+    out = capsys.readouterr().out
+    assert '"action": "rotate_logs"' in out and f"{outcome}, $" in out
+
+
+@pytest.mark.parametrize("kind", env.KINDS)
+def test_fixed_workflow_still_resolves(tmp_path, kind):
+    db = env.connect(fresh(tmp_path, [("billing-db", kind)]))
+    result = asyncio.run(run_workflow(db, "INC-101", client=scripted_plan(env.REMEDY.get(kind, "none"))))
+    assert result["cost_usd"] == pytest.approx(1000 * PRICE_IN + 100 * PRICE_OUT)
+    assert env.grade(db, "INC-101", kind)["success"]
